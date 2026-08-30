@@ -9,7 +9,9 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import androidx.camera.core.ImageProxy
 import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Delegate
 import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.gpu.CompatibilityList
 import org.tensorflow.lite.gpu.GpuDelegate
 import org.tensorflow.lite.nnapi.NnApiDelegate
 import java.io.ByteArrayOutputStream
@@ -18,10 +20,18 @@ import java.nio.ByteOrder
 import kotlin.system.measureNanoTime
 
 data class LivePrediction(val label: String, val confidence: Float)
+
 data class LiveInferenceResult(
     val predictions: List<LivePrediction>,
     val latencyMs: Double,
     val backend: Backend
+)
+
+/** Bundles the outcome of building the interpreter so properties can be set exactly once. */
+private data class InterpreterBuildResult(
+    val interpreter: Interpreter,
+    val delegate: Delegate?,
+    val backendUsed: Backend
 )
 
 /**
@@ -30,46 +40,38 @@ data class LiveInferenceResult(
  * a controlled timing loop — different job, different tuning needs.
  */
 class LiveClassifier(
-    context: Context,
+    private val context: Context,
     modelBytes: ByteArray,
-    backend: Backend
+    requestedBackend: Backend
 ) {
+    companion object {
+        private const val NUM_THREADS = 4
+        private const val TOP_K = 3
+        private const val MIN_CONFIDENCE = 0.01f
+    }
+
     private val labels: List<String> = try {
-        context.assets.open("labels.txt").bufferedReader().readLines()
+        context.assets.open("labels.txt").bufferedReader().useLines { it.toList() }
     } catch (e: Exception) {
         emptyList()
     }
 
-    private var delegate: org.tensorflow.lite.Delegate? = null
-    private val interpreter: Interpreter
+    // All three are assigned exactly once, from a single build() call below.
+    // This avoids the "'val' cannot be reassigned" error that comes from trying
+    // to assign these directly inside a try/catch inside init {}.
+    private val buildResult: InterpreterBuildResult = buildInterpreter(modelBytes, requestedBackend)
+    private val interpreter: Interpreter = buildResult.interpreter
+    private val delegate: Delegate? = buildResult.delegate
+    val backendUsed: Backend = buildResult.backendUsed
+
     private val inputWidth: Int
     private val inputHeight: Int
     private val isQuantized: Boolean
-    val backendUsed: Backend
+
+    @Volatile
+    private var closed = false
 
     init {
-        val buffer = ByteBuffer.allocateDirect(modelBytes.size).apply {
-            order(ByteOrder.nativeOrder())
-            put(modelBytes)
-            rewind()
-        }
-        val options = Interpreter.Options().apply { setNumThreads(4) }
-        var actualBackend = backend
-        try {
-            when (backend) {
-                Backend.GPU -> { delegate = GpuDelegate(); options.addDelegate(delegate) }
-                Backend.NNAPI -> { delegate = NnApiDelegate(); options.addDelegate(delegate) }
-                else -> {}
-            }
-            interpreter = Interpreter(buffer, options)
-        } catch (e: Exception) {
-            // Backend unavailable — fall back to plain CPU rather than crash the camera screen.
-            delegate = null
-            actualBackend = Backend.CPU
-            interpreter = Interpreter(buffer, Interpreter.Options().apply { setNumThreads(4) })
-        }
-        backendUsed = actualBackend
-
         val inputTensor = interpreter.getInputTensor(0)
         val shape = inputTensor.shape() // [1, height, width, channels]
         inputHeight = shape[1]
@@ -77,11 +79,54 @@ class LiveClassifier(
         isQuantized = inputTensor.dataType() == DataType.UINT8
     }
 
+    /**
+     * Builds the interpreter for the requested backend, falling back to CPU if the
+     * backend is unavailable on this device or delegate creation/interpreter init fails.
+     * Returns a single immutable bundle instead of mutating outer vals, sidestepping
+     * Kotlin's definite-assignment limitations for class properties inside try/catch.
+     */
+    private fun buildInterpreter(modelBytes: ByteArray, requestedBackend: Backend): InterpreterBuildResult {
+        val buffer = ByteBuffer.allocateDirect(modelBytes.size).apply {
+            order(ByteOrder.nativeOrder())
+            put(modelBytes)
+            rewind()
+        }
+
+        // Bail out early to CPU for backends we already know aren't supported,
+        // rather than relying purely on catching an exception later.
+        val effectiveBackend = when (requestedBackend) {
+            Backend.GPU -> if (CompatibilityList().isDelegateSupportedOnThisDevice) Backend.GPU else Backend.CPU
+            Backend.NPU, Backend.NNAPI, Backend.CPU -> requestedBackend
+        }
+
+        return try {
+            val options = Interpreter.Options().apply { setNumThreads(NUM_THREADS) }
+            val builtDelegate: Delegate? = when (effectiveBackend) {
+                Backend.GPU -> GpuDelegate().also { options.addDelegate(it) }
+                // Dedicated NPU silicon (Hexagon/APU/etc.) is reached through NNAPI on
+                // Android — there's no separate public TFLite NPU delegate class, so we
+                // route NPU requests through NnApiDelegate and let the OS pick the driver.
+                Backend.NPU, Backend.NNAPI -> NnApiDelegate().also { options.addDelegate(it) }
+                Backend.CPU -> null
+            }
+            val interpreter = Interpreter(buffer, options)
+            InterpreterBuildResult(interpreter, builtDelegate, effectiveBackend)
+        } catch (e: Exception) {
+            // Backend unavailable — fall back to plain CPU rather than crash the camera screen.
+            buffer.rewind()
+            val cpuOptions = Interpreter.Options().apply { setNumThreads(NUM_THREADS) }
+            val interpreter = Interpreter(buffer, cpuOptions)
+            InterpreterBuildResult(interpreter, null, Backend.CPU)
+        }
+    }
+
     fun close() {
+        if (closed) return
+        closed = true
         interpreter.close()
         when (delegate) {
-            is GpuDelegate -> (delegate as GpuDelegate).close()
-            is NnApiDelegate -> (delegate as NnApiDelegate).close()
+            is GpuDelegate -> delegate.close()
+            is NnApiDelegate -> delegate.close()
             else -> {}
         }
     }
@@ -105,7 +150,10 @@ class LiveClassifier(
         val bytes = out.toByteArray()
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
 
-        val matrix = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
+        val rotation = image.imageInfo.rotationDegrees.toFloat()
+        if (rotation == 0f) return bitmap
+
+        val matrix = Matrix().apply { postRotate(rotation) }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
@@ -136,6 +184,8 @@ class LiveClassifier(
 
     /** Runs one frame through the model. Call this off the main thread. */
     fun classify(image: ImageProxy): LiveInferenceResult {
+        check(!closed) { "classify() called after close()" }
+
         val bitmap = imageProxyToBitmap(image)
         val inputBuffer = bitmapToInputBuffer(bitmap)
 
@@ -144,14 +194,14 @@ class LiveClassifier(
 
         val predictions: List<LivePrediction>
         val latency = measureNanoTime {
-            if (isQuantized) {
+            predictions = if (isQuantized) {
                 val output = Array(1) { ByteArray(outputSize) }
                 interpreter.run(inputBuffer, output)
-                predictions = topPredictions(output[0].map { (it.toInt() and 0xFF) / 255f }, outputSize)
+                topPredictions(output[0].map { (it.toInt() and 0xFF) / 255f }, outputSize)
             } else {
                 val output = Array(1) { FloatArray(outputSize) }
                 interpreter.run(inputBuffer, output)
-                predictions = topPredictions(output[0].toList(), outputSize)
+                topPredictions(output[0].toList(), outputSize)
             }
         } / 1_000_000.0
 
@@ -160,13 +210,16 @@ class LiveClassifier(
 
     private fun topPredictions(scores: List<Float>, outputSize: Int): List<LivePrediction> {
         val labelOffset = if (outputSize == labels.size + 1) 1 else 0
-        return scores.withIndex()
+        return scores.asSequence()
+            .withIndex()
+            .filter { it.value >= MIN_CONFIDENCE }
             .sortedByDescending { it.value }
-            .take(3)
+            .take(TOP_K)
             .map { (index, score) ->
                 val labelIndex = index - labelOffset
                 val name = labels.getOrNull(labelIndex) ?: "Class #$index"
                 LivePrediction(name, score)
             }
+            .toList()
     }
 }

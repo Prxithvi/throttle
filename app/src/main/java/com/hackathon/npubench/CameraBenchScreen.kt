@@ -58,14 +58,6 @@ fun CameraBenchScreen(
     LaunchedEffect(Unit) {
         if (!hasPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
     }
-    var liveSnapshot by remember { mutableStateOf(telemetry.snapshot()) }
-
-    LaunchedEffect(Unit) {
-        while (true) {
-            liveSnapshot = telemetry.snapshot()
-            kotlinx.coroutines.delay(2000)
-        }
-    }
     Column(modifier = Modifier.fillMaxSize()) {
         Text(
             "Live Camera Classification",
