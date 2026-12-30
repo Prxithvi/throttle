@@ -5,6 +5,8 @@ I can't run Android Studio/an emulator from where I'm building this, so the
 steps below are written for you to run on your own machine — this gets you
 from "empty folder" to "app installed and running on a phone" in one sitting.
 
+![throttle animated demo: Android phone running a TFLite benchmark with CPU vs NPU latency, battery and thermal capture](assets/demo.gif)
+
 ## What's already built (V1 — CPU baseline)
 - Pick any `.tflite` model file from your phone's storage
 - Runs it through a plain TFLite CPU interpreter, 20 timed iterations
